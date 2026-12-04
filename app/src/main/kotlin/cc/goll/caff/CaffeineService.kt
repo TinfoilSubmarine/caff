@@ -3,8 +3,12 @@ package cc.goll.caff
 
 import android.app.Service
 
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 
+import android.os.Build
 import android.os.IBinder
 import android.os.Binder
 
@@ -29,11 +33,42 @@ class CaffeineService : Service() {
     // Used to keep track of whether the service has been started or not
     private var lastStartId: Int? = null
 
+    private var screenOffRegistered: Boolean = false
+
+    // Caffeine only exists to keep the screen on, so a screen that is turned
+    // off (for example with the power button) means it has done its job
+    private val screenOffReceiver: BroadcastReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != Intent.ACTION_SCREEN_OFF)
+                return
+
+            if (::WAKE_LOCK.isInitialized && WAKE_LOCK.isHeld)
+                releaseWakeLock(true)
+        }
+    }
+
 
     inner class CaffeineBinder : Binder() {
         fun getService(): CaffeineService = this@CaffeineService
     }
 
+
+    override fun onCreate() {
+        super.onCreate()
+
+        // A receiver registered at runtime still gets this broadcast on every
+        // API level, unlike one declared in the manifest
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            registerReceiver(
+                screenOffReceiver,
+                IntentFilter(Intent.ACTION_SCREEN_OFF),
+                Context.RECEIVER_NOT_EXPORTED
+            )
+        else
+            registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+
+        screenOffRegistered = true
+    }
 
     override fun onBind(intent: Intent): IBinder? {
         return binder
@@ -48,6 +83,15 @@ class CaffeineService : Service() {
         }
 
         return false
+    }
+
+    override fun onDestroy() {
+        if (screenOffRegistered) {
+            unregisterReceiver(screenOffReceiver)
+            screenOffRegistered = false
+        }
+
+        super.onDestroy()
     }
 
     override fun onStartCommand(intent: Intent, flags: Int, startId: Int): Int {

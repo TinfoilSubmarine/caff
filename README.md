@@ -25,6 +25,10 @@ different durations. If the tile is unavailable, you will have to disable
 battery optimizations (see [notes](#notes)). Long-pressing the tile will
 show a preferences menu, where custom durations can be added/removed.
 
+While caffeine is on, the tile shows the remaining time in its icon (an
+infinity symbol for the infinite duration), because single-cell tiles don't
+have room for the subtitle that wider tiles show.
+
 ## Building
 
 If you have `nix`, you can get a development shell

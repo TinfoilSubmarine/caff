@@ -4,7 +4,13 @@ package cc.goll.caff
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.ComponentName
+import android.content.res.Configuration
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.graphics.drawable.Icon
 
 import android.service.quicksettings.Tile
@@ -27,6 +33,10 @@ import cc.goll.caff.utils.HumanReadableTime
 class CaffeineTileService : TileService() {
     private lateinit var caffeine: CaffeineService
     private var bound: Boolean = false
+
+    // Single-cell tiles have no room for the subtitle, so the remaining time
+    // goes into the icon instead; there are only a handful of these
+    private val timeIcons = HashMap<String, Icon>()
 
     // If Android is optimizing battery usage for the app,
     // we won't be able to start @class CaffeineService
@@ -110,6 +120,47 @@ class CaffeineTileService : TileService() {
         }
     }
 
+    // Remaining time, compact enough to stay legible inside the icon
+    private fun timeText(duration: Int?, elapsed: Int): String {
+        if (duration == null || duration == Int.MAX_VALUE)
+            return "∞"
+
+        // Round up so that "0" is never shown while caffeine is on
+        val minutes = ((duration - elapsed).coerceAtLeast(0) + 59) / 60
+
+        return if (minutes >= 100) "${minutes / 60}h" else "$minutes"
+    }
+
+    private fun timeIcon(text: String): Icon = timeIcons.getOrPut(text) {
+        val size = (24 * resources.displayMetrics.density).toInt().coerceAtLeast(24)
+
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+
+        // @class SystemUI tints tile icons, so the color only matters if that
+        // tint is missing; pick one that is visible either way
+        val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (night) Color.WHITE else Color.BLACK
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            textSize = size * when {
+                text.length > 2 -> 0.55f
+                text.length > 1 -> 0.75f
+                else -> 0.9f
+            }
+        }
+
+        val metrics = paint.fontMetrics
+        val baseline = size / 2f - (metrics.ascent + metrics.descent) / 2f
+
+        canvas.drawText(text, size / 2f, baseline, paint)
+
+        Icon.createWithBitmap(bitmap)
+    }
+
 
     private final val tileUpdateScheduler: ScheduledExecutorService =
         Executors.newSingleThreadScheduledExecutor()
@@ -123,7 +174,11 @@ class CaffeineTileService : TileService() {
                 qsTile.subtitle = getRemaining()?.toString() ?: getString(R.string.qs_tile_infinite)
 
             qsTile.state = Tile.STATE_ACTIVE
-            qsTile.icon = Icon.createWithResource(this, R.drawable.local_cafe_filled)
+
+            // A single-cell tile has no room for the subtitle, so the remaining
+            // time goes into the icon, and an indefinite wake lock shows an
+            // infinity symbol there
+            qsTile.icon = timeIcon(timeText(caffeine.acquiredFor, caffeine.elapsed))
 
             tileUpdateFuture = tileUpdateScheduler.schedule({ updateTile() }, 900, TimeUnit.MILLISECONDS)
         } else {

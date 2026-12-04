@@ -4,5 +4,6 @@
     <string name="qs_tile_label">Caffeine</string>
     <string name="qs_tile_off">Off</string>
     <string name="qs_tile_infinite">Infinite</string>
+    <string name="qs_tile_battery_optimized">Disable battery optimization</string>
     <string name="act_prefs_label">Caff Preferences</string>
 </resources>

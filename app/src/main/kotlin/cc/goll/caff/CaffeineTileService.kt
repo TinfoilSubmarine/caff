@@ -2,8 +2,6 @@ package cc.goll.caff
 
 
 import android.content.Intent
-import android.content.ServiceConnection
-import android.content.ComponentName
 
 import android.graphics.drawable.Icon
 
@@ -11,132 +9,136 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 
 import android.os.Build
-import android.os.IBinder
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledFuture
 import java.util.TreeSet
-import java.util.Timer
 
 import cc.goll.caff.utils.HumanReadableTime
 
 
-class CaffeineTileService : TileService() {
-    private lateinit var caffeine: CaffeineService
-    private var bound: Boolean = false
+// How often the subtitle (remaining time) is refreshed while caffeine is on
+private const val TICK_MS: Long = 900
 
-    // If Android is optimizing battery usage for the app,
-    // we won't be able to start @class CaffeineService
+
+class CaffeineTileService : TileService() {
+    private var listening: Boolean = false
+
+    // Cached by @fun onStartListening; querying the package manager on every tap
+    // is avoidable IPC in the tap path
     private var batteryOptimizations: Boolean = false
+
+    // Duration requested while @class CaffeineService was still starting up, so
+    // that a second tap in that window advances instead of repeating
+    private var requested: Int? = null
 
     private val durations: TreeSet<Int> by lazy {
         CaffeineDurations.get(this)
     }
 
-    private val conn: ServiceConnection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName, service: IBinder) {
-            val binder = service as CaffeineService.CaffeineBinder
+    private val iconActive: Icon by lazy {
+        Icon.createWithResource(this, R.drawable.local_cafe_filled)
+    }
 
-            caffeine = binder.getService()
-            bound = true
+    private val iconInactive: Icon by lazy {
+        Icon.createWithResource(this, R.drawable.local_cafe_outline)
+    }
 
-            caffeine.acquiredFor.let {
-                iter.reset(it)
-            }
+    // @class TileService callbacks and @class Tile are main-thread objects,
+    // so all updates go through a main-thread @class Handler
+    private val handler = Handler(Looper.getMainLooper())
 
-            caffeine.persist = true
+    private val tick = Runnable { render() }
 
-            updateTile()
-        }
 
-        override fun onServiceDisconnected(name: ComponentName) {
-            bound = false
-        }
+    // Whether Android is optimizing battery usage for the app, in which case
+    // we can't start @class CaffeineService
+    private fun batteryOptimized(): Boolean {
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+
+        return !pm.isIgnoringBatteryOptimizations(BuildConfig.APPLICATION_ID)
+    }
+
+    // The duration caffeine is (or is about to be) active for,
+    // @val null if caffeine is off
+    private fun duration(): Int? =
+        CaffeineService.current?.acquiredFor ?: requested
+
+    private fun elapsed(): Int =
+        CaffeineService.current?.elapsed ?: 0
+
+    // The duration a tap should switch to, or @val null to turn caffeine off
+    private fun nextDuration(current: Int?): Int? {
+        if (durations.isEmpty())
+            return null
+
+        if (current == null)
+            return durations.first()
+
+        return durations.tailSet(current, false).firstOrNull()
     }
 
 
-    // Poor man's tagged union, using inheritance
-    open class Duration private constructor () {
-        class Active(val duration: Int) : Duration()
-        class Inactive() : Duration()
-    }
+    private fun showActive(remaining: HumanReadableTime?) {
+        if (!listening)
+            return
 
+        qsTile.state = Tile.STATE_ACTIVE
+        qsTile.icon = iconActive
 
-    // Iterator adapter over caffeine durations
-    private val iter = object : Iterator<Duration> {
-        private lateinit var inner: MutableIterator<Int>
-
-        override fun hasNext(): Boolean = true
-
-        override fun next(): Duration {
-            if (!::inner.isInitialized)
-                inner = durations.iterator()
-            
-            if (inner.hasNext())
-                return Duration.Active(inner.next())
-                    
-            inner = durations.iterator()
-            return Duration.Inactive()
-        }
-
-        // Resets the iterator
-        fun reset() {
-            inner = durations.iterator()
-        }
-
-        // Resets the iterator, starting from the next item after @val duration
-        fun reset(duration: Int?) {
-            if (duration != null && durations.contains(duration)) {
-                inner = durations.tailSet(duration).iterator()
-                inner.next()
-            } else {
-                reset()
-            }
-        }
-    }
-
-
-    private fun getRemaining(): HumanReadableTime? {
-        val acquired = caffeine.acquiredFor
-        val elapsed = caffeine.elapsed
-
-        return when (acquired) {
-            null -> null
-            Int.MAX_VALUE -> null
-            else -> HumanReadableTime(acquired - elapsed)
-        }
-    }
-
-
-    private final val tileUpdateScheduler: ScheduledExecutorService =
-        Executors.newSingleThreadScheduledExecutor()
-
-    private var tileUpdateFuture: ScheduledFuture<*>? = null
-    
-
-    private fun updateTile() {
-        if (caffeine.acquiredFor != null) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-                qsTile.subtitle = getRemaining()?.toString() ?: getString(R.string.qs_tile_infinite)
-
-            qsTile.state = Tile.STATE_ACTIVE
-            qsTile.icon = Icon.createWithResource(this, R.drawable.local_cafe_filled)
-
-            tileUpdateFuture = tileUpdateScheduler.schedule({ updateTile() }, 900, TimeUnit.MILLISECONDS)
-        } else {
-            iter.reset()
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-                qsTile.subtitle = getString(R.string.qs_tile_off)
-
-            qsTile.state = Tile.STATE_INACTIVE
-            qsTile.icon = Icon.createWithResource(this, R.drawable.local_cafe_outline)
-        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            qsTile.subtitle = remaining?.toString() ?: getString(R.string.qs_tile_infinite)
 
         qsTile.updateTile()
+
+        // Make sure only one refresh loop is ever running. Indefinite caffeine
+        // has no remaining time, so it needs no refresh at all.
+        handler.removeCallbacks(tick)
+        if (remaining != null)
+            handler.postDelayed(tick, TICK_MS)
+    }
+
+    private fun showInactive() {
+        handler.removeCallbacks(tick)
+
+        if (!listening)
+            return
+
+        qsTile.state = Tile.STATE_INACTIVE
+        qsTile.icon = iconInactive
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            qsTile.subtitle = getString(R.string.qs_tile_off)
+
+        qsTile.updateTile()
+    }
+
+    // Only used when caffeine really can't be toggled, i.e. when battery
+    // optimizations prevent us from starting @class CaffeineService
+    private fun showUnavailable() {
+        handler.removeCallbacks(tick)
+
+        qsTile.state = Tile.STATE_UNAVAILABLE
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            qsTile.subtitle = getString(R.string.qs_tile_battery_optimized)
+
+        qsTile.updateTile()
+    }
+
+    private fun render() {
+        val duration = duration()
+
+        if (duration == null) {
+            showInactive()
+            return
+        }
+
+        showActive(
+            if (duration == Int.MAX_VALUE) null
+            else HumanReadableTime((duration - elapsed()).coerceAtLeast(0))
+        )
     }
 
 
@@ -144,65 +146,94 @@ class CaffeineTileService : TileService() {
         super.onTileAdded()
 
         qsTile.label = getString(R.string.qs_tile_label)
-
-        if (batteryOptimizations)
-            qsTile.state = Tile.STATE_UNAVAILABLE
-
         qsTile.updateTile()
     }
 
     override fun onTileRemoved() {
+        listening = false
+
+        handler.removeCallbacks(tick)
+        CaffeineService.onStateChanged = null
+
         super.onTileRemoved()
     }
 
+    override fun onDestroy() {
+        handler.removeCallbacks(tick)
+        CaffeineService.onStateChanged = null
 
-    override fun onStartListening() { 
+        super.onDestroy()
+    }
+
+
+    override fun onStartListening() {
         super.onStartListening()
 
-        val pm: PowerManager = getSystemService(POWER_SERVICE) as PowerManager
+        listening = true
 
-        if (!pm.isIgnoringBatteryOptimizations(BuildConfig.APPLICATION_ID)) {
-            batteryOptimizations = true
+        batteryOptimizations = batteryOptimized()
+
+        if (batteryOptimizations) {
+            showUnavailable()
             return
         }
 
-        val intent = Intent(this, CaffeineService::class.java)
+        // Read the durations now so that the first tap doesn't have to
+        CaffeineDurations.get(this)
 
-        startService(intent)
-        bindService(intent, conn, 0)
+        // The service is authoritative whenever it has an instance
+        requested = CaffeineService.current?.acquiredFor
+
+        CaffeineService.onStateChanged = {
+            requested = CaffeineService.current?.acquiredFor
+            render()
+        }
+
+        render()
     }
 
     override fun onStopListening() {
+        listening = false
+
+        handler.removeCallbacks(tick)
+        CaffeineService.onStateChanged = null
+
         super.onStopListening()
-
-        tileUpdateFuture?.cancel(false)
-
-        if (!batteryOptimizations)
-            unbindService(conn)
-
-        if (::caffeine.isInitialized)
-            caffeine.persist = false
     }
 
 
     override fun onClick() {
         super.onClick()
 
-        if (batteryOptimizations || !::caffeine.isInitialized) {
-            qsTile.state = Tile.STATE_UNAVAILABLE
-            qsTile.updateTile()
-
+        if (batteryOptimizations) {
+            showUnavailable()
             return
         }
 
-        caffeine.releaseWakeLock()
+        val next = nextDuration(duration())
 
-        iter.next().let {
-            if (it is Duration.Active) {
-                caffeine.acquireWakeLockFor(it.duration)
-            }
-        } 
+        val intent = Intent(this, CaffeineService::class.java).putExtra(
+            CaffeineService.EXTRA_DURATION,
+            next ?: CaffeineService.DURATION_OFF
+        )
 
-        updateTile()
+        try {
+            startService(intent)
+        } catch (e: IllegalStateException) {
+            // Background start restrictions: the tap can't be honored, so don't
+            // pretend that it was
+            return
+        }
+
+        requested = next
+
+        if (next == null) {
+            showInactive()
+        } else {
+            showActive(
+                if (next == Int.MAX_VALUE) null
+                else HumanReadableTime(next)
+            )
+        }
     }
 }

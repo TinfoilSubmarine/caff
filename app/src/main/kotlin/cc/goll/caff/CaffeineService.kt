@@ -3,74 +3,50 @@ package cc.goll.caff
 
 import android.app.Service
 
+import android.content.Context
 import android.content.Intent
 
-import android.os.IBinder
-import android.os.Binder
-
-import android.os.PowerManager
 import android.os.CountDownTimer
+import android.os.IBinder
+import android.os.PowerManager
 
-
-private lateinit var WAKE_LOCK: PowerManager.WakeLock;
 
 // Amount of milliseconds in a second
 private const val S_TO_MS: Long = 1000
 
+// @val EXTRA_DURATION value of a start that requests no state change
+private const val DURATION_UNCHANGED: Int = -1
 
-// This service must be explicitly started using @fun startService,
-// bound to using @fun bindService and then unbound using @fun unbindService.
+
+// Owns the caffeine wake lock and its timeout timer.
 //
-// It will stop itself automatically when no one is
-// bound to it and it isn't holding any wake locks.
+// @class CaffeineTileService runs in the same process and reaches this service
+// through @val current instead of binding to it: a binder connection put an IPC
+// round trip (and a connection race) in front of every tap, which made the tile
+// feel laggy and lose taps.
 class CaffeineService : Service() {
-    private val binder = CaffeineBinder()
+    companion object {
+        // The live instance of this service, if any
+        @Volatile
+        var current: CaffeineService? = null
+            private set
 
-    // Used to keep track of whether the service has been started or not
-    private var lastStartId: Int? = null
+        // Invoked on the main thread after the state changes, so that
+        // @class CaffeineTileService can redraw without polling
+        @Volatile
+        var onStateChanged: (() -> Unit)? = null
 
+        // Extra carrying the requested duration in seconds,
+        // or @val DURATION_OFF to release the wake lock
+        const val EXTRA_DURATION: String = "cc.goll.caff.DURATION"
 
-    inner class CaffeineBinder : Binder() {
-        fun getService(): CaffeineService = this@CaffeineService
+        // @val EXTRA_DURATION value that turns caffeine off
+        const val DURATION_OFF: Int = -2
     }
 
 
-    override fun onBind(intent: Intent): IBinder? {
-        return binder
-    }
-
-    override fun onUnbind(intent: Intent): Boolean {
-        if (!WAKE_LOCK.isHeld) {
-            // If the value is null, we weren't started, which shouldn't happen.
-            // Either way, we just won't be stopped, so everything is fine.
-            stopSelfResult(lastStartId ?: 0)
-            lastStartId = null
-        }
-
-        return false
-    }
-
-    override fun onStartCommand(intent: Intent, flags: Int, startId: Int): Int {
-        // Create a wake lock. This is done once for each execution of the application.
-        if (!::WAKE_LOCK.isInitialized) {
-            @Suppress("DEPRECATION")
-            WAKE_LOCK = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(
-                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE,
-                "cc.goll.caff:caffeine"
-            )
-
-            WAKE_LOCK.setReferenceCounted(false)
-        }
-
-        // NOTE: we don't care about earlier startService calls that may not have finished their lifecycle
-        lastStartId = startId
-        
-        return START_REDELIVER_INTENT
-    }
-
-
-    // Whether this service should keep running if a caffeine timer runs out
-    var persist: Boolean = false
+    private lateinit var wakeLock: PowerManager.WakeLock
+    private var timer: CountDownTimer? = null
 
     // How much time has elapsed since the wake lock was acquired
     var elapsed: Int = 0
@@ -83,15 +59,85 @@ class CaffeineService : Service() {
         private set
 
 
-    private var timer: CountDownTimer? = null
+    override fun onCreate() {
+        super.onCreate()
 
+        @Suppress("DEPRECATION")
+        wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE,
+            "cc.goll.caff:caffeine"
+        )
+
+        wakeLock.setReferenceCounted(false)
+
+        current = this
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val requested = intent?.getIntExtra(EXTRA_DURATION, DURATION_UNCHANGED)
+            ?: DURATION_UNCHANGED
+
+        when (requested) {
+            DURATION_UNCHANGED -> Unit
+            DURATION_OFF -> setDuration(null)
+            else -> setDuration(requested)
+        }
+
+        // The tile redraws from our state, so it never has to guess
+        onStateChanged?.invoke()
+
+        // A start that requested nothing (e.g. a restart) leaves us with no
+        // reason to keep running
+        stopIfIdle()
+
+        return START_NOT_STICKY
+    }
+
+    // Nobody binds to this service; @class CaffeineTileService uses @val current
+    override fun onBind(intent: Intent): IBinder? = null
+
+    override fun onDestroy() {
+        timer?.cancel()
+        timer = null
+
+        elapsed = 0
+        acquiredFor = null
+
+        if (::wakeLock.isInitialized && wakeLock.isHeld)
+            wakeLock.release()
+
+        current = null
+
+        super.onDestroy()
+
+        // The wake lock died with us, so tell the tile that caffeine is off
+        onStateChanged?.invoke()
+    }
+
+
+    // Sets the wake lock to @param duration seconds,
+    // or releases it if @param is @val null
+    private fun setDuration(duration: Int?) {
+        if (duration == null) {
+            releaseWakeLock()
+            stopIfIdle()
+
+            return
+        }
+
+        if (duration == acquiredFor)
+            return
+
+        releaseWakeLock()
+        acquireWakeLockFor(duration)
+    }
 
     // Acquire a wake lock for @param duration seconds.
-    // 
+    //
     // If @param duration is @val Int.MAX_VALUE, acquires a wake
-    // lock indefinitely (until @fun releaseWakeLock is called)
-    fun acquireWakeLockFor(duration: Int): Boolean {
-        if (WAKE_LOCK.isHeld)
+    // lock indefinitely (until it is released)
+    private fun acquireWakeLockFor(duration: Int): Boolean {
+        if (wakeLock.isHeld)
             return false
 
         // Add a grace period of 1s so the user can read the duration shown initially
@@ -99,13 +145,13 @@ class CaffeineService : Service() {
 
         elapsed = 0
         acquiredFor = duration
-        
-        WAKE_LOCK.acquire()
+
+        wakeLock.acquire()
 
         timer = when (duration) {
             Int.MAX_VALUE -> null
-            else -> object : CountDownTimer(duration * S_TO_MS, 1 * S_TO_MS) {
-                override fun onTick(remaining: Long) {                    
+            else -> object : CountDownTimer(duration * S_TO_MS, S_TO_MS) {
+                override fun onTick(remaining: Long) {
                     if (grace > 0)
                         elapsed++
 
@@ -113,7 +159,10 @@ class CaffeineService : Service() {
                 }
 
                 override fun onFinish() {
-                    releaseWakeLock(!persist)
+                    releaseWakeLock()
+                    stopIfIdle()
+
+                    onStateChanged?.invoke()
                 }
             }.start()
         }
@@ -121,24 +170,22 @@ class CaffeineService : Service() {
         return true
     }
 
-    private fun releaseWakeLock(shouldStop: Boolean) {
+    private fun releaseWakeLock() {
         elapsed = 0
         acquiredFor = null
 
         timer?.cancel()
+        timer = null
 
-        WAKE_LOCK.release()
-
-        if (shouldStop) {
-            stopSelfResult(lastStartId ?: 0)
-            lastStartId = null
-        }
+        // Releasing a wake lock that isn't held throws
+        if (::wakeLock.isInitialized && wakeLock.isHeld)
+            wakeLock.release()
     }
 
-    fun releaseWakeLock() {
-        // If @class CaffeineTileService has asked to release the wake lock,
-        // it will probably ask us to acquire a new wake lock soon, so keep
-        // running (if that isn't the case, we will be unbound either way)
-        releaseWakeLock(false)
+    // Stops the service if it isn't holding the wake lock, so that we don't sit
+    // in the background doing nothing
+    private fun stopIfIdle() {
+        if (acquiredFor == null && current != null)
+            stopSelf()
     }
 }
